@@ -227,6 +227,27 @@ impl ClaudeVersionCheck {
     }
 }
 
+/// The Claude Code release from which upstream passes `--await-initialize` to
+/// the CLI it bundles.
+const AWAIT_INITIALIZE_MINIMUM_CLAUDE_CODE_VERSION: (u64, u64, u64) = (2, 1, 337);
+/// What the bundled CLI reported when it was bundled (`claude --version`),
+/// written beside it by whoever bundles it.
+const BUNDLED_CLI_VERSION_FILE: &str = "claude.version";
+
+/// Whether `cli_path` is the bundled CLI and known to accept
+/// `--await-initialize`. Unlike the Python package, this crate does not choose
+/// the bundled version, so it goes by the version file; without one the flag
+/// stays off, as an older CLI would exit on it.
+pub(crate) fn bundled_cli_awaits_initialize(cli_path: &str) -> bool {
+    bundled_cli_path().is_some_and(|bundled| {
+        Path::new(cli_path) == bundled
+            && std::fs::read_to_string(bundled.with_file_name(BUNDLED_CLI_VERSION_FILE))
+                .ok()
+                .and_then(|version| parse_version_prefix(version.trim()))
+                .is_some_and(|version| version >= AWAIT_INITIALIZE_MINIMUM_CLAUDE_CODE_VERSION)
+    })
+}
+
 fn bundled_cli_path() -> Option<PathBuf> {
     let cli_name = if cfg!(windows) {
         "claude.exe"

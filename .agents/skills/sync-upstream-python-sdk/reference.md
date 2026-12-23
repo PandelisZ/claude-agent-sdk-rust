@@ -60,6 +60,10 @@ field-extraction semantics, not just the type shape.
   oneshots, messages stream to `MessageStream`. Mirrors Python `_internal/query.py`
   incl. stdin run-end semantics (`has_bidirectional_needs`, session_state idle,
   deferring task tracking, ceiling).
+- `internal/response.rs` (prompt accounting) and `internal/until_idle.rs`
+  (`_receive_until_idle`) implement `wait_for_background_agents`.
+- `internal/sandbox_settings.rs` builds the `--settings` value when `sandbox`
+  is set (Python `_build_settings_value` and helpers).
 - `ErrorResultTracker` (error.rs) replaces a trailing ProcessError with `ResultError`.
 - serde_json `preserve_order` is enabled crate-wide (Python dict order parity).
 

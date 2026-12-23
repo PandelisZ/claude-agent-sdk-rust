@@ -28,7 +28,7 @@ use crate::internal::transport::{SubprocessCLITransport, Transport, TransportOpt
 use crate::types::config::warn_if_can_use_tool_shadowed;
 use crate::types::{
     ClaudeAgentOptions, ContentBlock, ContextUsageResponse, MCPStatusResponse, Message,
-    PermissionMode, UserMessageInput,
+    PermissionMode, SDKControlSetPermissionModeResponse, UserMessageInput,
 };
 
 type JsonMap = serde_json::Map<String, serde_json::Value>;
@@ -266,7 +266,8 @@ impl ClaudeAgentClient {
             return Err(error);
         }
 
-        let config = RuntimeConfig::from_options(&options, !self.custom_transport);
+        let mut config = RuntimeConfig::from_options(&options, !self.custom_transport);
+        config.read_until_idle = options.wait_for_background_agents;
         // The runtime is kept local until initialize succeeds: if this future
         // is dropped while waiting, dropping the runtime closes the session,
         // instead of leaving a half-initialized runtime that makes the next
@@ -400,7 +401,7 @@ impl ClaudeAgentClient {
         let runtime = self.runtime()?;
         let message = user_message(&content.into(), &session_id.into());
         let shared = runtime.shared();
-        shared.write_json(&shared.stamp(message)).await
+        shared.write_json(&shared.prepare_prompt(message)).await
     }
 
     /// Stream prompt messages, filling in `session_id` `"default"` where a
@@ -431,7 +432,7 @@ impl ClaudeAgentClient {
                     .entry("session_id")
                     .or_insert_with(|| serde_json::Value::String(session_id.clone()));
             }
-            shared.write_json(&shared.stamp(message)).await?;
+            shared.write_json(&shared.prepare_prompt(message)).await?;
         }
         Ok(())
     }
@@ -449,6 +450,13 @@ impl ClaudeAgentClient {
 
     /// Stream messages up to and including the next `ResultMessage` (Python
     /// `receive_response()`).
+    ///
+    /// With [`ClaudeAgentOptions::wait_for_background_agents`] set, the
+    /// response goes on past a result while Claude Code reports that it is
+    /// still busy (say, a background sub-agent is running): the turns Claude
+    /// runs when such work finishes are streamed too, until it is idle. The
+    /// stream can then hold several results and end on another message, or
+    /// hold none after an [`Self::interrupt`] between turns.
     pub fn receive_response(&self) -> MessageStream {
         self.message_stream(true, false)
     }
@@ -524,6 +532,11 @@ impl ClaudeAgentClient {
     /// Close the session: flush the transcript mirror, cancel in-flight
     /// control handlers, close the transport (stdin EOF, then SIGTERM/SIGKILL
     /// if the CLI does not exit) and remove a materialized resume directory.
+    ///
+    /// A CLI still running 5 seconds after its input is closed (writing a
+    /// reply, or waiting on background work) is stopped, that work is lost,
+    /// and a warning is logged. To let background sub-agents finish first,
+    /// see [`ClaudeAgentOptions::wait_for_background_agents`].
     pub async fn disconnect(&mut self) -> Result<()> {
         self.disconnect_with(true).await
     }
@@ -563,18 +576,38 @@ impl ClaudeAgentClient {
     }
 
     pub async fn interrupt(&self) -> Result<()> {
+        self.runtime()?.shared().prompts().note_interrupt();
         self.control(serde_json::json!({"subtype": "interrupt"}))
             .await?;
         Ok(())
     }
 
-    pub async fn set_permission_mode(&self, mode: PermissionMode) -> Result<()> {
-        self.control(serde_json::json!({
-            "subtype": "set_permission_mode",
-            "mode": mode,
-        }))
-        .await?;
-        Ok(())
+    /// Change the permission mode. While Claude is still working, the change
+    /// applies to the current prompt too.
+    ///
+    /// Returns the mode now in effect, or `None` if Claude Code did not
+    /// report one this SDK knows. Keep the returned mode, not the argument:
+    /// from Claude Code 2.1.319 on they can differ, when `Auto` is requested
+    /// during a model change and another mode is set before that finishes.
+    /// Fails if Claude Code refuses the mode, for example
+    /// `BypassPermissions` in a session not started with it.
+    pub async fn set_permission_mode(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<Option<SDKControlSetPermissionModeResponse>> {
+        let response = self
+            .control(serde_json::json!({
+                "subtype": "set_permission_mode",
+                "mode": mode,
+            }))
+            .await?;
+        let current = match response.get("mode").and_then(|mode| mode.as_str()) {
+            // Claude Code's alias for "default".
+            Some("manual") => Some(PermissionMode::Default),
+            Some(mode) => PermissionMode::from_wire(mode),
+            None => None,
+        };
+        Ok(current.map(|mode| SDKControlSetPermissionModeResponse { mode }))
     }
 
     pub async fn set_model(&self, model: Option<String>) -> Result<()> {

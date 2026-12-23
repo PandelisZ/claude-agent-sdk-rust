@@ -10,8 +10,8 @@ use crate::error::{ClaudeSDKError, Result};
 use crate::sessions::chain;
 use crate::sessions::lite::{parse_session_info_from_lite, read_session_lite};
 use crate::sessions::paths::{
-    self, canonicalize_path, find_project_dir, get_worktree_paths, is_valid_uuid,
-    probe_directory_candidates, project_dir_entries, sanitize_path, MAX_SANITIZED_LENGTH,
+    self, canonicalize_path, find_project_dir, get_worktree_paths, is_valid_uuid, normcase,
+    probe_directory_candidates, project_dir_entries,
 };
 use crate::sessions::{py_json, sanitize, ListSessionsOptions, SDKSessionInfo, SessionMessage};
 use std::collections::{HashMap, HashSet};
@@ -93,62 +93,28 @@ async fn list_sessions_for_project(
     include_worktrees: bool,
 ) -> Vec<SDKSessionInfo> {
     let canonical = canonicalize_path(directory);
-    let worktree_paths = if include_worktrees {
+    let mut worktree_paths = if include_worktrees {
         get_worktree_paths(&canonical).await
     } else {
         Vec::new()
     };
-
-    let single_dir = || match find_project_dir(&canonical) {
-        Some(project_dir) => apply_sort_limit_offset(
-            read_sessions_from_dir(&project_dir, Some(&canonical)),
-            limit,
-            offset,
-        ),
-        None => Vec::new(),
-    };
     if worktree_paths.len() <= 1 {
-        return single_dir();
+        // No other worktree: only the directory itself is listed, even when
+        // it is a subdirectory of the repository.
+        worktree_paths.clear();
     }
 
-    let case_insensitive = cfg!(windows);
-    let fold = |name: &str| {
-        if case_insensitive {
-            name.to_lowercase()
-        } else {
-            name.to_string()
-        }
-    };
-    let mut indexed: Vec<(String, String)> = worktree_paths
-        .iter()
-        .map(|worktree| (worktree.clone(), fold(&sanitize_path(worktree))))
-        .collect();
-    indexed.sort_by_key(|(_, prefix)| std::cmp::Reverse(prefix.len()));
-
-    let Some(all_dirents) = project_dir_entries(true) else {
-        return single_dir();
-    };
-
+    // The user's actual directory first (it can be a subdirectory of a
+    // worktree), then each worktree, resolved the same way as the lookups of
+    // a single session resolve them.
     let mut all_sessions = Vec::new();
     let mut seen_dirs = HashSet::new();
-    if let Some(project_dir) = find_project_dir(&canonical) {
-        seen_dirs.insert(fold(&dir_name(&project_dir)));
-        all_sessions.extend(read_sessions_from_dir(&project_dir, Some(&canonical)));
-    }
-    for entry in all_dirents {
-        let name = fold(&dir_name(&entry));
-        if seen_dirs.contains(&name) {
+    for path in std::iter::once(&canonical).chain(&worktree_paths) {
+        let Some(project_dir) = find_project_dir(path) else {
             continue;
-        }
-        for (worktree, prefix) in &indexed {
-            let is_match = name == *prefix
-                || (prefix.len() >= MAX_SANITIZED_LENGTH
-                    && name.starts_with(&format!("{prefix}-")));
-            if is_match {
-                seen_dirs.insert(name.clone());
-                all_sessions.extend(read_sessions_from_dir(&entry, Some(worktree)));
-                break;
-            }
+        };
+        if seen_dirs.insert(normcase(&dir_name(&project_dir))) {
+            all_sessions.extend(read_sessions_from_dir(&project_dir, Some(path)));
         }
     }
     apply_sort_limit_offset(deduplicate_by_session_id(all_sessions), limit, offset)

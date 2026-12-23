@@ -19,6 +19,10 @@ use crate::types::ClaudeAgentOptions;
 /// `CLAUDE_CONFIG_DIR` is unset.
 const KEYCHAIN_SERVICE_NAME: &str = "Claude Code-credentials";
 
+/// Config dir whose OS credential store entry the CLI uses, when it differs
+/// from `CLAUDE_CONFIG_DIR`.
+const SECURE_STORAGE_DIR_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+
 /// User-settings keys that misbehave under a redirected `CLAUDE_CONFIG_DIR`.
 const RESUME_SETTINGS_STRIPPED_KEYS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
 
@@ -116,7 +120,32 @@ pub fn apply_materialized_options(
     options: &ClaudeAgentOptions,
     materialized: &MaterializedResume,
 ) -> ClaudeAgentOptions {
+    apply_materialized_options_with_env(options, materialized, |name| std::env::var(name).ok())
+}
+
+/// Also points `CLAUDE_SECURESTORAGE_CONFIG_DIR` at the original config dir
+/// (unless the caller set it), so the CLI still finds its login in the OS
+/// credential store.
+pub(crate) fn apply_materialized_options_with_env(
+    options: &ClaudeAgentOptions,
+    materialized: &MaterializedResume,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> ClaudeAgentOptions {
     let mut options = options.clone();
+    if !options.env.contains_key(SECURE_STORAGE_DIR_ENV) {
+        // Either variable in options.env beats an inherited one, so an
+        // inherited value can't select a different account's login.
+        let storage_dir = match options.env.get("CLAUDE_CONFIG_DIR") {
+            Some(dir) => Some(dir.clone()),
+            None if process_env(SECURE_STORAGE_DIR_ENV).is_some() => None,
+            // "" selects the default entry, used when CLAUDE_CONFIG_DIR is
+            // unset.
+            None => Some(process_env("CLAUDE_CONFIG_DIR").unwrap_or_default()),
+        };
+        if let Some(dir) = storage_dir {
+            options.env.insert(SECURE_STORAGE_DIR_ENV.to_string(), dir);
+        }
+    }
     options.env.insert(
         "CLAUDE_CONFIG_DIR".to_string(),
         materialized.config_dir.to_string_lossy().to_string(),

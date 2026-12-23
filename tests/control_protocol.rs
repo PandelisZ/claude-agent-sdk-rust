@@ -560,3 +560,68 @@ async fn mcp_message_without_server_name_is_a_control_error() {
         "Missing server_name or message for MCP request"
     );
 }
+
+#[test]
+fn ask_when_auto_mode_cannot_check_is_sent_only_when_on() {
+    let request = |ask: bool| {
+        let options = claude_code_sdk_rust::ClaudeAgentOptions::builder()
+            .ask_when_auto_mode_cannot_check(ask)
+            .build();
+        initialize_request(&ControlCallbacks::from_options(&options))
+    };
+    assert_eq!(request(true)["askWhenAutoModeCannotCheck"], true);
+    assert!(request(false).get("askWhenAutoModeCannotCheck").is_none());
+}
+
+#[tokio::test]
+async fn permission_requests_carry_auto_mode_unchecked_and_blank_denies_get_a_message() {
+    // The callback denies with what it saw, or with a blank message.
+    let options = claude_code_sdk_rust::ClaudeAgentOptions::builder()
+        .can_use_tool(|_, input, context| async move {
+            Ok(claude_code_sdk_rust::PermissionResult::deny(
+                match input.get("blank").and_then(|blank| blank.as_str()) {
+                    Some(blank) => blank.to_string(),
+                    None => context.auto_mode_unchecked.to_string(),
+                },
+            ))
+        })
+        .build();
+    let callbacks = ControlCallbacks::from_options(&options);
+    let message = |extra: serde_json::Value| {
+        let mut request = serde_json::json!({
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {}, "tool_use_id": "t",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            request[key] = value.clone();
+        }
+        let callbacks = &callbacks;
+        async move {
+            let frame = serde_json::json!({
+                "type": "control_request", "request_id": "r", "request": request,
+            });
+            let response = claude_code_sdk_rust::internal::control::control_request_response(
+                callbacks, &frame,
+            )
+            .await
+            .unwrap();
+            response["response"]["response"]["message"].clone()
+        }
+    };
+    assert_eq!(
+        message(serde_json::json!({"auto_mode_unchecked": true})).await,
+        "true"
+    );
+    for other in [
+        serde_json::json!({}),
+        serde_json::json!({"auto_mode_unchecked": "true"}),
+        serde_json::json!({"auto_mode_unchecked": null}),
+    ] {
+        assert_eq!(message(other).await, "false");
+    }
+    for blank in ["", " \n\t"] {
+        assert_eq!(
+            message(serde_json::json!({"input": {"blank": blank}})).await,
+            "Permission to use Bash has been denied."
+        );
+    }
+}

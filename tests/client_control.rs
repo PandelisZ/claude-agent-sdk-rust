@@ -900,3 +900,41 @@ async fn receive_response_stream_does_not_borrow_the_client() {
     let messages: Vec<_> = stream.try_collect().await.unwrap();
     assert_eq!(messages.len(), 1);
 }
+
+#[tokio::test]
+async fn set_permission_mode_returns_the_mode_in_effect() {
+    use claude_code_sdk_rust::PermissionMode;
+
+    let transport = MockTransport::new();
+    let mut client = make_client(ClaudeAgentOptions::default(), &transport);
+    client.connect().await.unwrap();
+    for (index, (response, expected)) in [
+        (
+            serde_json::json!({"mode": "plan"}),
+            Some(PermissionMode::Plan),
+        ),
+        (
+            serde_json::json!({"mode": "manual"}),
+            Some(PermissionMode::Default),
+        ),
+        (serde_json::json!({"mode": "from-the-future"}), None),
+        (serde_json::json!({"mode": 3}), None),
+        (serde_json::json!({}), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let answer = async {
+            transport
+                .wait_until("set_permission_mode", |s| s.writes.len() == index + 2)
+                .await;
+            let id = transport.lock().writes[index + 1]["request_id"].clone();
+            transport.push(serde_json::json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": id, "response": response}
+            }));
+        };
+        let (result, ()) = tokio::join!(client.set_permission_mode(PermissionMode::Auto), answer);
+        assert_eq!(result.unwrap().map(|current| current.mode), expected);
+    }
+}

@@ -9,12 +9,7 @@ use crate::types::{
 fn empty_tools_list_serializes_to_disable_all_tools_like_python_sdk() {
     let args = args_for(ClaudeAgentOptions::builder().tools(Vec::new()).build());
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--tools")
-            .map(|window| window[1].as_str()),
-        Some("")
-    );
+    assert_eq!(flag_value(&args, "--tools"), Some(""));
 }
 
 fn args_for(options: ClaudeAgentOptions) -> Vec<String> {
@@ -30,18 +25,8 @@ fn serializes_permission_mode_and_betas_as_cli_wire_values() {
 
     let args = args_for(options);
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--permission-mode")
-            .map(|window| window[1].as_str()),
-        Some("acceptEdits")
-    );
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--betas")
-            .map(|window| window[1].as_str()),
-        Some("context-1m-2025-08-07")
-    );
+    assert_eq!(flag_value(&args, "--permission-mode"), Some("acceptEdits"));
+    assert_eq!(flag_value(&args, "--betas"), Some("context-1m-2025-08-07"));
 }
 
 #[test]
@@ -74,22 +59,10 @@ fn serializes_thinking_and_json_schema_like_python_sdk() {
 
     let args = args_for(options);
 
+    assert_eq!(flag_value(&args, "--thinking"), Some("adaptive"));
+    assert_eq!(flag_value(&args, "--thinking-display"), Some("summarized"));
     assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--thinking")
-            .map(|window| window[1].as_str()),
-        Some("adaptive")
-    );
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--thinking-display")
-            .map(|window| window[1].as_str()),
-        Some("summarized")
-    );
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--json-schema")
-            .map(|window| window[1].as_str()),
+        flag_value(&args, "--json-schema"),
         Some(expected_schema.as_str())
     );
 }
@@ -106,13 +79,8 @@ fn disabled_thinking_does_not_forward_display() {
 
     let args = args_for(options);
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--thinking")
-            .map(|window| window[1].as_str()),
-        Some("disabled")
-    );
-    assert!(!args.iter().any(|arg| arg == "--thinking-display"));
+    assert_eq!(flag_value(&args, "--thinking"), Some("disabled"));
+    assert_eq!(flag_value(&args, "--thinking-display"), None);
 }
 
 #[test]
@@ -131,12 +99,7 @@ fn serializes_current_python_sdk_session_and_control_flags() {
     let args = args_for(options);
 
     assert!(args.iter().any(|arg| arg == "--session-id=session-123"));
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--task-budget")
-            .map(|window| window[1].as_str()),
-        Some("100000")
-    );
+    assert_eq!(flag_value(&args, "--task-budget"), Some("100000"));
     assert!(args.iter().any(|arg| arg == "--include-hook-events"));
     assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
     assert!(args
@@ -152,12 +115,7 @@ fn can_use_tool_defaults_permission_prompt_tool_to_stdio() {
 
     let args = args_for(options);
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--permission-prompt-tool")
-            .map(|window| window[1].as_str()),
-        Some("stdio")
-    );
+    assert_eq!(flag_value(&args, "--permission-prompt-tool"), Some("stdio"));
 }
 
 #[test]
@@ -169,12 +127,7 @@ fn serializes_mcp_servers_raw_config_like_python_sdk() {
             .build(),
     );
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--mcp-config")
-            .map(|window| window[1].as_str()),
-        Some(json_config)
-    );
+    assert_eq!(flag_value(&args, "--mcp-config"), Some(json_config));
 
     let path = "/path/to/mcp-config.json";
     let args = args_for(
@@ -182,12 +135,7 @@ fn serializes_mcp_servers_raw_config_like_python_sdk() {
             .mcp_servers_config(path)
             .build(),
     );
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--mcp-config")
-            .map(|window| window[1].as_str()),
-        Some(path)
-    );
+    assert_eq!(flag_value(&args, "--mcp-config"), Some(path));
 }
 
 #[test]
@@ -200,9 +148,7 @@ fn skills_config_adds_skill_tool_and_default_setting_sources() {
     let args = args_for(options);
 
     assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--allowedTools")
-            .map(|window| window[1].as_str()),
+        flag_value(&args, "--allowedTools"),
         Some("Read,Skill(reviewer),Skill(planner)")
     );
     assert!(args
@@ -220,12 +166,7 @@ fn skills_all_deduplicates_skill_tool_and_respects_explicit_setting_sources() {
 
     let args = args_for(options);
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--allowedTools")
-            .map(|window| window[1].as_str()),
-        Some("Skill")
-    );
+    assert_eq!(flag_value(&args, "--allowedTools"), Some("Skill"));
     assert!(args.iter().any(|arg| arg == "--setting-sources="));
 }
 
@@ -296,18 +237,19 @@ fn serializes_effort_level_as_cli_wire_value() {
             .build(),
     );
 
-    assert_eq!(
-        args.windows(2)
-            .find(|window| window[0] == "--effort")
-            .map(|window| window[1].as_str()),
-        Some("xhigh")
-    );
+    assert_eq!(flag_value(&args, "--effort"), Some("xhigh"));
 }
 
+/// The value of `flag`, sent as `--flag=value` or as two arguments.
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|window| window[0] == flag)
-        .map(|window| window[1].as_str())
+    args.iter().enumerate().find_map(|(index, arg)| {
+        let rest = arg.strip_prefix(flag)?;
+        match rest.strip_prefix('=') {
+            Some(value) => Some(value),
+            None if rest.is_empty() => args.get(index + 1).map(String::as_str),
+            None => None,
+        }
+    })
 }
 
 #[test]
@@ -395,13 +337,13 @@ fn extra_args_keep_insertion_order_position_and_equals_for_dash_values() {
             .effort(crate::types::EffortLevel::High)
             .build(),
     );
-    let plugin = args.iter().position(|a| a == "--plugin-dir").unwrap();
-    let start = plugin + 2;
+    let plugin = args.iter().position(|a| a == "--plugin-dir=/p").unwrap();
+    let start = plugin + 1;
     assert_eq!(
         &args[start..start + 5],
         &["--zeta", "2", "--alpha", "value", "--dash=-x"]
     );
-    assert_eq!(args[start + 5], "--effort");
+    assert_eq!(args[start + 5], "--effort=high");
 }
 
 #[test]
@@ -488,7 +430,7 @@ fn truthiness_gates_match_python_sdk() {
         "--settings",
         "--mcp-config",
     ] {
-        assert!(!args.iter().any(|a| a == flag), "{flag} should be omitted");
+        assert_eq!(flag_value(&args, flag), None, "{flag} should be omitted");
     }
     assert_eq!(
         flag_value(
@@ -531,7 +473,7 @@ fn custom_system_prompt_uses_system_prompt_flag_and_setters_are_exclusive() {
     assert!(options.system_prompt_file.is_none());
     let args = args_for(options.clone());
     assert_eq!(flag_value(&args, "--system-prompt"), Some("be terse"));
-    assert!(!args.iter().any(|a| a == "--system-prompt-file"));
+    assert_eq!(flag_value(&args, "--system-prompt-file"), None);
     assert_eq!(options.system_prompt_snapshot(), Some(false));
     assert_eq!(options.exclude_dynamic_sections(), None);
 
@@ -701,7 +643,7 @@ fn tools_and_tools_preset_are_last_write_wins() {
             .build(),
     );
     assert_eq!(flag_value(&args, "--tools"), Some("default"));
-    assert_eq!(args.iter().filter(|a| *a == "--tools").count(), 1);
+    assert_eq!(args.iter().filter(|a| a.starts_with("--tools")).count(), 1);
 }
 
 fn mcp_config_values(args: &[String]) -> Vec<String> {
@@ -776,4 +718,57 @@ fn external_mcp_server_with_same_name_replaces_sdk_server() {
     let configs = mcp_config_values(&args_for(options));
     let value: serde_json::Value = serde_json::from_str(&configs[0]).unwrap();
     assert_eq!(value["mcpServers"]["local"]["command"], "docs-server");
+}
+
+#[test]
+fn option_values_that_look_like_flags_stay_values() {
+    let args = args_for(
+        ClaudeAgentOptions::builder()
+            .system_prompt("--dangerously-skip-permissions")
+            .model("-m")
+            .add_dir("--add")
+            .settings("-settings.json")
+            .mcp_servers_config("-mcp.json")
+            .build(),
+    );
+    assert!(args.contains(&"--system-prompt=--dangerously-skip-permissions".to_string()));
+    assert!(args.contains(&"--model=-m".to_string()));
+    assert!(args.contains(&"--add-dir=--add".to_string()));
+    assert!(args.contains(&"--mcp-config=-mcp.json".to_string()));
+    // Claude Code 2.0.69 and earlier ignore "--settings=<value>".
+    let at = args.iter().position(|arg| arg == "--settings").unwrap();
+    assert_eq!(args[at + 1], "./-settings.json");
+}
+
+#[test]
+fn a_session_store_with_nothing_to_continue_starts_fresh() {
+    let continued = || ClaudeAgentOptions::builder().continue_conversation(true);
+    assert!(args_for(continued().build()).contains(&"--continue".to_string()));
+    let args = args_for(
+        continued()
+            .session_store(crate::session_store::InMemorySessionStore::new())
+            .build(),
+    );
+    assert!(!args.contains(&"--continue".to_string()));
+}
+
+#[test]
+fn await_initialize_is_for_resumes_with_a_supporting_bundled_cli() {
+    let awaits = |options: ClaudeAgentOptions, supported: bool| {
+        super::cli_args::should_await_initialize(&TransportOptions::from(&options), supported)
+    };
+    let builder = ClaudeAgentOptions::builder;
+    let resumed = builder().resume("s").build();
+    assert!(awaits(resumed.clone(), true));
+    assert!(!awaits(resumed, false));
+    assert!(awaits(builder().continue_conversation(true).build(), true));
+    assert!(awaits(builder().extra_arg("resume=s", None).build(), true));
+    assert!(!awaits(builder().build(), true));
+    assert!(!awaits(builder().resume("").build(), true));
+    for flag in ["sdk-url", "sdk-url=ws://x", "await-initialize"] {
+        let options = builder().resume("s").extra_arg(flag, None).build();
+        assert!(!awaits(options, true), "{flag}");
+    }
+    let similar = builder().resume("s").extra_arg("sdk-url-x", None).build();
+    assert!(awaits(similar, true));
 }

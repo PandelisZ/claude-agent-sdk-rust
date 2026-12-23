@@ -78,6 +78,8 @@ pub mod hooks;
 pub use hooks::*;
 pub mod config;
 pub use config::*;
+pub mod sandbox;
+pub use sandbox::*;
 pub mod agent_options;
 pub use agent_options::*;
 
@@ -119,6 +121,13 @@ impl PermissionMode {
             _ => return None,
         })
     }
+}
+
+/// What [`crate::ClaudeAgentClient::set_permission_mode`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SDKControlSetPermissionModeResponse {
+    /// The mode now in effect.
+    pub mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +576,13 @@ pub struct ToolPermissionContext {
     pub title: Option<String>,
     pub display_name: Option<String>,
     pub description: Option<String>,
+    /// Auto mode's safety check did not run for this call: show it to a
+    /// person. `decision_reason` has the sentence to show, but it can be the
+    /// tool's own reason for asking, so also say that nothing checked the
+    /// call. An allow covers this call only: the CLI drops any
+    /// `updated_permissions` returned with it. See
+    /// [`ClaudeAgentOptions::ask_when_auto_mode_cannot_check`].
+    pub auto_mode_unchecked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -576,6 +592,8 @@ pub enum PermissionResult {
         updated_permissions: Option<Vec<PermissionUpdate>>,
     },
     Deny {
+        /// Why the call was denied. If blank, the SDK sends a sentence naming
+        /// the tool.
         message: String,
         interrupt: bool,
     },

@@ -17,61 +17,6 @@ pub enum SessionStoreFlushMode {
     Eager,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SandboxNetworkConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_domains: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub denied_domains: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_managed_domains_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_unix_sockets: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_all_unix_sockets: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_local_binding: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_mach_lookup: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_proxy_port: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub socks_proxy_port: Option<i32>,
-}
-
-/// Sandbox violations to leave unreported (Python `SandboxIgnoreViolations`,
-/// `dict[str, list[str]]`).
-///
-/// Maps a command pattern to a list of strings. A violation is left
-/// unreported when the command's text contains the pattern and the
-/// violation's text contains one of the strings. The pattern `"*"` matches
-/// every command. Both checks are plain substring matches, not globs.
-///
-/// Example: `{"*": ["/etc/hosts"]}` leaves violations that mention
-/// `/etc/hosts` unreported for every command. This only affects which
-/// violations are reported, not what the sandbox blocks.
-pub type SandboxIgnoreViolations = std::collections::BTreeMap<String, Vec<String>>;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SandboxSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_allow_bash_if_sandboxed: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub excluded_commands: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_unsandboxed_commands: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network: Option<SandboxNetworkConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ignore_violations: Option<SandboxIgnoreViolations>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_weaker_nested_sandbox: Option<bool>,
-}
-
 /// A subagent definition (Python `AgentDefinition`), sent in the initialize
 /// request's `agents` map with `None` fields left out.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

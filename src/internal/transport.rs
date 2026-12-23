@@ -606,7 +606,13 @@ impl Transport for SubprocessCLITransport {
         // Validate the resolved CLI before spawning it.
         crate::internal::cli_discovery::reject_windows_batch_cli(&cli_path, cfg!(windows))?;
 
-        let args = self.build_args()?;
+        let mut args = self.build_args()?;
+        if crate::internal::cli_args::should_await_initialize(
+            &self.options,
+            crate::internal::cli_discovery::bundled_cli_awaits_initialize(&cli_path),
+        ) {
+            args.push("--await-initialize".to_string());
+        }
         let env = self.build_env();
 
         if let Some(ref cwd) = self.options.cwd {
@@ -836,6 +842,18 @@ impl SubprocessCLITransport {
             let running = matches!(child.try_wait(), Ok(None));
             let exited_on_eof = graceful && tokio::time::timeout(stage, child.wait()).await.is_ok();
             if running && !exited_on_eof {
+                if graceful && matches!(child.try_wait(), Ok(None)) {
+                    // Nothing else reports that work was stopped.
+                    tracing::warn!(
+                        "Claude Code (pid {}) was still running {stage:?} after its input was \
+                         closed, so the SDK stopped it. Any unfinished work was lost, such as a \
+                         reply in progress, a sub-agent or a background shell command. To let \
+                         background sub-agents finish, read the query stream to its end, or set \
+                         ClaudeAgentOptions::wait_for_background_agents and read \
+                         ClaudeAgentClient::receive_response() to the end before disconnecting.",
+                        child.id().unwrap_or_default(),
+                    );
+                }
                 terminate(&mut child);
                 if tokio::time::timeout(stage, child.wait()).await.is_err() {
                     let _ = child.start_kill();

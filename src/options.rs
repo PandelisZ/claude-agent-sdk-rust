@@ -372,6 +372,21 @@ impl ClaudeAgentOptionsBuilder {
         self
     }
 
+    /// Keep `receive_response()` reading past a result while background
+    /// sub-agents run. See [`ClaudeAgentOptions::wait_for_background_agents`].
+    pub fn wait_for_background_agents(mut self, wait: bool) -> Self {
+        self.options.wait_for_background_agents = wait;
+        self
+    }
+
+    /// Send tool calls auto mode cannot check to `can_use_tool`. See
+    /// [`ClaudeAgentOptions::ask_when_auto_mode_cannot_check`] first: only
+    /// for callbacks answered by a person.
+    pub fn ask_when_auto_mode_cannot_check(mut self, ask: bool) -> Self {
+        self.options.ask_when_auto_mode_cannot_check = ask;
+        self
+    }
+
     pub fn strict_mcp_config(mut self, strict: bool) -> Self {
         self.options.strict_mcp_config = strict;
         self

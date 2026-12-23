@@ -1111,9 +1111,14 @@ async fn typed_option_literals_reach_argv_and_initialize_like_python() {
     let argv = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
     let argv: Vec<&str> = argv.lines().collect();
     let flag = |name: &str| {
-        argv.iter()
-            .position(|a| *a == name)
-            .map(|i| argv[i + 1].to_string())
+        // `--flag=value`, or two arguments (`--settings`).
+        argv.iter().enumerate().find_map(|(i, arg)| {
+            let rest = arg.strip_prefix(name)?;
+            match rest.strip_prefix('=') {
+                Some(value) => Some(value.to_string()),
+                None => rest.is_empty().then(|| argv[i + 1].to_string()),
+            }
+        })
     };
     assert_eq!(flag("--max-thinking-tokens").as_deref(), Some("2048"));
     assert_eq!(flag("--thinking-display").as_deref(), Some("summarized"));

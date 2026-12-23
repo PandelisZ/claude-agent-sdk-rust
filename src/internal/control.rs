@@ -10,6 +10,7 @@
 use crate::error::{CLIConnectionError, ClaudeSDKError, Result};
 use crate::internal::sdk_mcp::answer_mcp_control_request;
 use crate::internal::transport::Transport;
+use crate::sessions::sanitize::py_strip;
 use crate::types::config::{permission_suggestions_from_values, permission_updates_to_wire};
 use crate::types::hooks::{hook_matcher_wire_config, hooks_block_on_failure};
 use crate::types::{
@@ -38,6 +39,8 @@ pub struct ControlCallbacks {
     pub skills: Option<Vec<String>>,
     /// Send `forwardSubagentText: true` on initialize.
     pub forward_subagent_text: bool,
+    /// Send `askWhenAutoModeCannotCheck: true` on initialize.
+    pub ask_when_auto_mode_cannot_check: bool,
     /// Some hook matcher fails closed (`on_failure` other than `"continue"`),
     /// so the initialize response must confirm the CLI honors it.
     pub hooks_block_on_failure: bool,
@@ -59,6 +62,7 @@ impl ControlCallbacks {
                 Some(SkillsConfig::All) | None => None,
             },
             forward_subagent_text: options.forward_subagent_text,
+            ask_when_auto_mode_cannot_check: options.ask_when_auto_mode_cannot_check,
             hooks_block_on_failure: hooks_block_on_failure(&options.hooks),
         }
     }
@@ -99,6 +103,12 @@ pub fn initialize_request(callbacks: &ControlCallbacks) -> serde_json::Value {
     if callbacks.forward_subagent_text {
         request.insert(
             "forwardSubagentText".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if callbacks.ask_when_auto_mode_cannot_check {
+        request.insert(
+            "askWhenAutoModeCannotCheck".to_string(),
             serde_json::Value::Bool(true),
         );
     }
@@ -486,9 +496,13 @@ async fn answer_can_use_tool(
         title: string_field(request, "title"),
         display_name: string_field(request, "display_name"),
         description: string_field(request, "description"),
+        auto_mode_unchecked: request.get("auto_mode_unchecked")
+            == Some(&serde_json::Value::Bool(true)),
     };
-    let result = callback.call(tool_name, input.clone(), context).await?;
-    Ok(permission_result_response(result, input))
+    let result = callback
+        .call(tool_name.clone(), input.clone(), context)
+        .await?;
+    Ok(permission_result_response(&tool_name, result, input))
 }
 
 fn string_field(request: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
@@ -496,6 +510,7 @@ fn string_field(request: &serde_json::Map<String, serde_json::Value>, key: &str)
 }
 
 fn permission_result_response(
+    tool_name: &str,
     result: PermissionResult,
     original_input: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Value {
@@ -527,6 +542,13 @@ fn permission_result_response(
             serde_json::Value::Object(response)
         }
         PermissionResult::Deny { message, interrupt } => {
+            // Claude Code can put this message in an error tool result, and
+            // the API refuses one with empty content.
+            let message = if py_strip(&message).is_empty() {
+                format!("Permission to use {tool_name} has been denied.")
+            } else {
+                message
+            };
             let mut response = serde_json::Map::new();
             response.insert(
                 "behavior".to_string(),

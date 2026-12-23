@@ -4,12 +4,19 @@ State file for the `sync-upstream-python-sdk` skill. Records the last upstream
 commit of `anthropics/claude-agent-sdk-python` that this Rust crate was synced
 to. Update both fields after each successful sync pass.
 
-version: v0.2.189
-commit: 6c1b03f920981a5e93efae884a31fadbfabb9418
+version: v0.2.203
+commit: 8ef4c7ce82db1ae0b3dd26178c5fcdc32a01a57b
 
 ## Sync log
 
 <!-- Newest first. One line per sync: date - upstream version (commit) - notes. -->
+- 2026-12-23 - v0.2.203 (8ef4c7c) - wait_for_background_agents,
+  ask_when_auto_mode_cannot_check, sandbox types and settings merge, equals-form
+  argv, set_permission_mode result, store-resume credential entry, deferred-tool
+  resume, long-path session matching, fork compactMetadata. Skipped as
+  Python-only: TypedDict schema markers, asyncio cancellation shielding, bundled
+  CLI bumps. Difference: --await-initialize also needs a `claude.version` file
+  beside the bundled CLI (2.1.337+). Crate v0.6.0 (breaking). Audit: 0 NEW.
 - 2026-11-26 - v0.2.189 (6c1b03f) - Full-surface parity pass (119 audited gaps
   across messages/errors, hooks/permissions, options/argv/transport, control
   protocol/client/query, sessions/store, SDK MCP). Background runtime router,

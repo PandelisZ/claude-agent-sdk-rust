@@ -6,6 +6,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (pre-1.0: breaking changes bump the minor version).
 
+## [0.6.0] - 2026-12-23
+
+Upstream parity with the Python `claude-agent-sdk` **v0.2.203**
+(`anthropics/claude-agent-sdk-python`, commit `8ef4c7c`), up from v0.2.189.
+
+### Breaking
+
+- `ClaudeAgentClient::set_permission_mode` returns
+  `Option<SDKControlSetPermissionModeResponse>`: the mode now in effect, which
+  can differ from the one requested.
+- New public fields on `ClaudeAgentOptions`, `ToolPermissionContext`,
+  `SandboxSettings`, `SandboxNetworkConfig` and `ControlCallbacks`. Code that
+  builds these with a struct literal and no `..Default::default()` must add it.
+- With the `sandbox` option set, a `sandbox` block in `settings` is merged
+  with it instead of being replaced (see Fixed).
+
+### Added
+
+- `wait_for_background_agents`: `receive_response()` (and `stream_message`,
+  `run_client_stream`) goes on past a result while background sub-agents run,
+  until Claude is idle. Off by default.
+- `ask_when_auto_mode_cannot_check`: tool calls that auto mode cannot check go
+  to `can_use_tool`, with `ToolPermissionContext::auto_mode_unchecked` set,
+  instead of being refused. Off by default.
+- The full sandbox surface: `SandboxFilesystemConfig`,
+  `SandboxCredentialsConfig` (with `SandboxCredentialFileEntry`,
+  `SandboxCredentialEnvVarEntry`, `SandboxAwsPair`, `SandboxSigv4Config`),
+  `SandboxTlsTerminateConfig`, `SandboxRipgrepConfig`, and
+  `fail_if_unavailable`, `strict_allowlist`,
+  `enable_weaker_network_isolation`, `allow_apple_events`.
+- A warning is logged when closing a session stops a CLI that is still
+  running.
+- `--await-initialize` is passed when resuming with a bundled CLI whose
+  `claude.version` file names 2.1.337 or later.
+
+### Fixed
+
+- The `sandbox` option no longer discards the `sandbox` block of `settings`.
+  They are merged; deny lists are combined, and values from `settings` that
+  would undo a limit the option sets are dropped. A settings file is protected
+  from sandboxed writes, and its relative paths keep their meaning. The
+  `settings` extra arg is merged too, instead of replacing the result.
+- Settings errors no longer quote malformed inline JSON, which can hold
+  secrets.
+- Option values go to the CLI as `--flag=value`, so a value that begins with
+  dashes is never read as an option.
+- `continue_conversation` with a session store that has nothing to continue
+  starts fresh, instead of continuing a local transcript the store never saw.
+- Resuming from a session store keeps the login in the OS credential store
+  (`CLAUDE_SECURESTORAGE_CONFIG_DIR`).
+- A blank `PermissionResult::Deny` message is replaced by a sentence naming
+  the tool; the API refuses an empty tool result.
+- With an empty prompt stream, input stays open while the CLI reruns a
+  deferred tool call, so its callbacks are answered.
+- Session lookups for paths over 200 characters no longer match another
+  project that shares the truncated prefix.
+- Forking a compacted session points its lists of kept messages at the fork.
+
 ## [0.5.1] - 2026-11-26
 
 ### Fixed

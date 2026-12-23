@@ -94,6 +94,9 @@ fn options_with_magic_tool(call_count: Arc<AtomicUsize>, allow_tool: bool) -> Cl
         .include_partial_messages(true)
         .max_turns(3)
         .sdk_mcp_server("roder", server)
+        // Leave out the developer's own MCP servers and connectors, whose
+        // tool schemas can overflow the model's context.
+        .strict_mcp_config(true)
         .tools(Vec::new()) // disable built-ins; only the MCP tool is available
         .can_use_tool(move |tool_name, _input, _ctx| async move {
             if allow_tool && tool_name == "mcp__roder__magic_word" {

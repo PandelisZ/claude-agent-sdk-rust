@@ -104,6 +104,39 @@ pub(crate) fn derive_title_from_entries(raw: &[Entry]) -> Option<String> {
     Some(lite::extract_first_prompt_from_head(&jsonl)).filter(|prompt| !prompt.is_empty())
 }
 
+/// `_remap_compact_metadata`: point a compaction's lists of kept messages at
+/// the fork's UUIDs.
+///
+/// On resume, the CLI puts the kept messages after their anchor (normally the
+/// summary). A fork cut at or before the anchor has no place for them, so its
+/// list is left unchanged: the CLI skips a list whose UUIDs it can't find.
+fn remap_compact_metadata(
+    metadata: &mut Entry,
+    new_uuids: &HashMap<String, String>,
+    fork_end: Option<&str>,
+) {
+    fn remap(value: &mut Value, new_uuids: &HashMap<String, String>) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(|item| remap(item, new_uuids)),
+            Value::String(text) => {
+                if let Some(mapped) = new_uuids.get(text) {
+                    text.clone_from(mapped);
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in ["preservedMessages", "preservedSegment"] {
+        let Some(kept) = metadata.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let anchor = kept.get("anchorUuid").and_then(Value::as_str);
+        if anchor.is_some_and(|anchor| new_uuids.contains_key(anchor) && fork_end != Some(anchor)) {
+            kept.values_mut().for_each(|value| remap(value, new_uuids));
+        }
+    }
+}
+
 fn no_messages(session_id: &str) -> ClaudeSDKError {
     ClaudeSDKError::Session(format!("Session {session_id} has no messages to fork"))
 }
@@ -228,6 +261,9 @@ pub(crate) fn build_fork_entries(
             "forkedFrom".to_string(),
             json!({"sessionId": session_id, "messageUuid": original_uuid}),
         );
+        if let Some(Value::Object(metadata)) = forked.get_mut("compactMetadata") {
+            remap_compact_metadata(metadata, &uuid_mapping, up_to_message_id);
+        }
         for key in ["teamName", "agentName", "slug", "sourceToolAssistantUUID"] {
             forked.shift_remove(key);
         }

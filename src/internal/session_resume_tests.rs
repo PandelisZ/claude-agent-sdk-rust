@@ -1,6 +1,7 @@
 use super::session_resume::{
-    apply_materialized_options, copy_auth_files, is_safe_subpath, materialize_resume_session,
-    redact_refresh_token, strip_settings_for_resume,
+    apply_materialized_options, apply_materialized_options_with_env, copy_auth_files,
+    is_safe_subpath, materialize_resume_session, redact_refresh_token, strip_settings_for_resume,
+    MaterializedResume,
 };
 use crate::session_store::{
     project_key_for_directory, InMemorySessionStore, SessionKey, SessionListSubkeysKey,
@@ -549,4 +550,41 @@ fn validates_subpaths() {
     assert!(!is_safe_subpath("C:\\escape", &session_dir));
     assert!(!is_safe_subpath("C:escape", &session_dir));
     assert!(!is_safe_subpath("sub\0agents", &session_dir));
+}
+
+#[test]
+fn store_resume_keeps_the_os_credential_store_entry() {
+    let materialized = MaterializedResume {
+        config_dir: "/tmp/resume".into(),
+        resume_session_id: "s".to_string(),
+    };
+    let storage_dir = |options_env: &[(&str, &str)], process_env: &[(&str, &str)]| {
+        let mut options = ClaudeAgentOptions::default();
+        for (key, value) in options_env {
+            options.env.insert(key.to_string(), value.to_string());
+        }
+        let applied = apply_materialized_options_with_env(&options, &materialized, |name| {
+            process_env
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        });
+        assert_eq!(applied.env["CLAUDE_CONFIG_DIR"], "/tmp/resume");
+        applied.env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR").cloned()
+    };
+    const STORAGE: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+    const CONFIG: &str = "CLAUDE_CONFIG_DIR";
+    assert_eq!(storage_dir(&[], &[]).as_deref(), Some(""));
+    assert_eq!(storage_dir(&[], &[(CONFIG, "/p")]).as_deref(), Some("/p"));
+    // An inherited value reaches the CLI by itself.
+    assert_eq!(storage_dir(&[], &[(STORAGE, "/s"), (CONFIG, "/p")]), None);
+    // Either variable in options.env beats an inherited one.
+    assert_eq!(
+        storage_dir(&[(CONFIG, "/o")], &[(STORAGE, "/s")]).as_deref(),
+        Some("/o")
+    );
+    assert_eq!(
+        storage_dir(&[(STORAGE, "/mine"), (CONFIG, "/o")], &[]).as_deref(),
+        Some("/mine")
+    );
 }

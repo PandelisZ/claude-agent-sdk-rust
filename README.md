@@ -255,6 +255,10 @@ Option areas include:
   session-store mirroring
 - `client_app` (sent as `CLAUDE_AGENT_SDK_CLIENT_APP`), `verbatim_prompts`
   (no `@path` expansion or slash commands), `forward_subagent_text`
+- `wait_for_background_agents`: `receive_response()` goes on past a result
+  while background sub-agents run, until Claude is idle
+- `ask_when_auto_mode_cannot_check`: tool calls auto mode cannot check go to
+  `can_use_tool` (only for callbacks a person answers)
 - stderr callback, file checkpointing, partial messages
 
 ## SDK MCP servers

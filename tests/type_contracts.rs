@@ -638,3 +638,73 @@ fn sdk_mcp_custom_server_registers_an_sdk_config() {
     let server = options.sdk_mcp_servers.get("echo").expect("registered");
     assert!(server.is_custom());
 }
+
+// --- upstream v0.2.203 --------------------------------------------------------
+
+#[test]
+fn sandbox_settings_round_trip_every_upstream_key() {
+    let wire = serde_json::json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "autoAllowBashIfSandboxed": false,
+        "excludedCommands": ["git"],
+        "allowUnsandboxedCommands": false,
+        "network": {
+            "allowedDomains": ["a"], "deniedDomains": ["b"], "strictAllowlist": true,
+            "allowManagedDomainsOnly": true, "allowUnixSockets": ["/s"],
+            "allowAllUnixSockets": false, "allowLocalBinding": true,
+            "allowMachLookup": ["m"], "httpProxyPort": 1, "socksProxyPort": 2,
+            "tlsTerminate": {"caCertPath": "/c", "caKeyPath": "/k"},
+        },
+        "filesystem": {
+            "allowWrite": ["/w"], "denyWrite": ["/dw"], "denyRead": ["/dr"],
+            "allowRead": ["/r"], "allowManagedReadPathsOnly": true, "disabled": false,
+        },
+        "credentials": {
+            "preset": "standard",
+            "files": [{
+                "path": "~/.netrc", "mode": "mask", "extract": "(x)",
+                "onExtractNoMatch": "error", "decode": "jwt", "maskClaims": ["sub"],
+                "maskDuplicates": true, "injectHosts": ["h"],
+            }],
+            "envVars": [{
+                "name": "TOKEN", "mode": "deny", "extract": "(x)",
+                "onExtractNoMatch": "warn", "decode": "jwt", "maskClaims": ["sub"],
+                "injectHosts": ["h"],
+            }],
+            "allowPlaintextInject": false,
+            "awsPairs": [{
+                "accessKeyIdVar": "A", "secretAccessKeyVar": "S", "sessionTokenVar": "T",
+            }],
+            "sigv4": {"streaming": "deny", "presigned": "passthrough", "sigv4a": "deny"},
+        },
+        "ignoreViolations": {"*": ["x"]},
+        "enableWeakerNestedSandbox": false,
+        "enableWeakerNetworkIsolation": false,
+        "allowAppleEvents": false,
+        "ripgrep": {"command": "/rg", "args": ["--hidden"]},
+    });
+    let parsed: claude_code_sdk_rust::SandboxSettings =
+        serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+
+    use claude_code_sdk_rust::{
+        SandboxCredentialEnvVarEntry, SandboxCredentialFileEntry, SandboxCredentialMode,
+    };
+    assert_eq!(
+        serde_json::to_value(SandboxCredentialFileEntry::new(
+            "~/.aws",
+            SandboxCredentialMode::Deny
+        ))
+        .unwrap(),
+        serde_json::json!({"path": "~/.aws", "mode": "deny"})
+    );
+    assert_eq!(
+        serde_json::to_value(SandboxCredentialEnvVarEntry::new(
+            "KEY",
+            SandboxCredentialMode::Mask
+        ))
+        .unwrap(),
+        serde_json::json!({"name": "KEY", "mode": "mask"})
+    );
+}

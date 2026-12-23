@@ -118,13 +118,26 @@ pub(crate) fn simple_hash(value: &str) -> String {
     out.iter().rev().collect()
 }
 
+/// The sanitized form of a path, before any truncation.
+fn full_sanitize(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect()
+}
+
+/// `os.path.normcase` for a directory name: case-insensitive on Windows.
+pub(crate) fn normcase(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
 /// `_sanitize_path`: every non-ASCII-alphanumeric code point becomes `-`;
 /// long names are truncated and suffixed with a hash.
 pub(crate) fn sanitize_path(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
-        .collect();
+    let sanitized = full_sanitize(name);
     if sanitized.len() <= MAX_SANITIZED_LENGTH {
         sanitized
     } else {
@@ -136,8 +149,69 @@ pub(crate) fn sanitize_path(name: &str) -> String {
     }
 }
 
-/// `_find_project_dir`: exact sanitized match, else (for names longer than
-/// [`MAX_SANITIZED_LENGTH`]) the first directory sharing the truncated prefix.
+/// `_read_session_project_path`: the project path a session file was stored
+/// under, if recorded. That is the last "relocated" stamp (the CLI's /cd keeps
+/// the original cwd on earlier entries), else the first entry's `cwd`. Only
+/// top-level fields count: tool inputs and results are nested objects that can
+/// carry the same keys.
+fn read_session_project_path(file_path: &Path) -> Option<String> {
+    use std::io::BufRead;
+
+    fn cwd_field(entry: &serde_json::Value, key: &str) -> Option<String> {
+        entry.get(key)?.as_str().map(str::to_string)
+    }
+    let lite = crate::sessions::lite::read_session_lite(file_path)?;
+    let relocated = lite
+        .tail
+        .split('\n')
+        .rev()
+        .filter(|line| line.contains("\"relocatedCwd\""))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(|t| t.as_str()) == Some("relocated"))
+        .find_map(|entry| cwd_field(&entry, "relocatedCwd"));
+    if relocated.is_some() {
+        return relocated;
+    }
+    // Line by line rather than from the head: a long first prompt can push
+    // the first complete entry with a cwd past the head window.
+    let mut reader = std::io::BufReader::new(std::fs::File::open(file_path).ok()?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).ok()? > 0 {
+        // Skip the parse for lines that can't match; most of them don't.
+        if line.windows(5).any(|window| window == b"\"cwd\"") {
+            let cwd = serde_json::from_slice::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|entry| cwd_field(&entry, "cwd"));
+            if cwd.is_some() {
+                return cwd;
+            }
+        }
+        line.clear();
+    }
+    None
+}
+
+/// `_dir_belongs_to_project`: whether any session in `project_dir` was stored
+/// under `project_path`, comparing full sanitized forms. A directory with no
+/// recorded path does not match.
+fn dir_belongs_to_project(project_dir: &Path, project_path: &str) -> bool {
+    let wanted = normcase(&full_sanitize(project_path));
+    let Ok(entries) = std::fs::read_dir(project_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file())
+        .filter_map(|path| read_session_project_path(&path))
+        .any(|cwd| !cwd.is_empty() && normcase(&full_sanitize(&nfc(&cwd))) == wanted)
+}
+
+/// `_find_project_dir`: exact sanitized match, else, for names longer than
+/// [`MAX_SANITIZED_LENGTH`], a directory sharing the truncated prefix (older
+/// CLI builds used another hash for the suffix). Two long paths can share
+/// that prefix, so such a directory counts only if its sessions record this
+/// path.
 pub(crate) fn find_project_dir(project_path: &str) -> Option<PathBuf> {
     let projects = projects_dir(None);
     let sanitized = sanitize_path(project_path);
@@ -148,18 +222,17 @@ pub(crate) fn find_project_dir(project_path: &str) -> Option<PathBuf> {
     if sanitized.len() <= MAX_SANITIZED_LENGTH {
         return None;
     }
-    let prefix = format!("{}-", &sanitized[..MAX_SANITIZED_LENGTH]);
-    std::fs::read_dir(&projects)
+    let prefix = normcase(&format!("{}-", &sanitized[..MAX_SANITIZED_LENGTH]));
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&projects)
         .ok()?
         .flatten()
+        .filter(|entry| normcase(&entry.file_name().to_string_lossy()).starts_with(&prefix))
         .map(|entry| entry.path())
-        .find(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&prefix))
-        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .find(|dir| dir_belongs_to_project(dir, project_path))
 }
 
 /// `_get_worktree_paths`: `git worktree list --porcelain` (5 s timeout) run in

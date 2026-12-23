@@ -1,8 +1,7 @@
-use std::path::Path;
-
-use crate::error::{CLIConnectionError, ClaudeSDKError, Result};
+use crate::error::{ClaudeSDKError, Result};
 use crate::types::{SettingSource, SkillsConfig};
 
+use super::sandbox_settings::build_settings_value;
 use super::transport::TransportOptions;
 
 /// cmd.exe metacharacters, plus the quote character cmd.exe uses to toggle its
@@ -176,58 +175,6 @@ fn effective_setting_sources(options: &TransportOptions) -> Option<Vec<SettingSo
         .map(|_| vec![SettingSource::User, SettingSource::Project])
 }
 
-/// Load the caller's settings for the sandbox merge. Read a path as the CLI
-/// does: relative to `cwd`, with or without a BOM.
-fn load_settings_object(
-    settings: Option<&str>,
-    cwd: Option<&str>,
-) -> std::result::Result<serde_json::Map<String, serde_json::Value>, String> {
-    let Some(settings) = settings else {
-        return Ok(serde_json::Map::new());
-    };
-    let trimmed = settings.trim();
-    let text = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        trimmed.to_string()
-    } else {
-        let path = Path::new(cwd.unwrap_or("")).join(trimmed);
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("{e}: {}", py_repr(&path.to_string_lossy())))?;
-        content
-            .strip_prefix('\u{feff}')
-            .map(str::to_string)
-            .unwrap_or(content)
-    };
-    match serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())? {
-        serde_json::Value::Object(map) => Ok(map),
-        other => Err(format!(
-            "settings must be a JSON object, got {}",
-            match other {
-                serde_json::Value::Array(_) => "an array",
-                serde_json::Value::String(_) => "a string",
-                serde_json::Value::Number(_) => "a number",
-                serde_json::Value::Bool(_) => "a boolean",
-                _ => "null",
-            }
-        )),
-    }
-}
-
-/// Build the `--settings` value, merging sandbox settings in if provided.
-///
-/// Settings that can't be loaded fail closed: launching without them would
-/// drop the caller's permission rules and hooks.
-fn build_settings_value(options: &TransportOptions) -> Result<Option<String>> {
-    let Some(sandbox) = &options.sandbox else {
-        return Ok(options.settings.clone());
-    };
-
-    let mut settings = load_settings_object(options.settings.as_deref(), options.cwd.as_deref())
-        .map_err(|e| CLIConnectionError::new(format!("Failed to load settings: {e}")))?;
-    settings.insert("sandbox".to_string(), serde_json::to_value(sandbox)?);
-
-    Ok(Some(serde_json::Value::Object(settings).to_string()))
-}
-
 /// Python `str(float)`: integral values keep a trailing `.0`.
 fn python_float_str(value: f64) -> String {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e16 {
@@ -237,13 +184,30 @@ fn python_float_str(value: f64) -> String {
     }
 }
 
-fn push_flag(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
-    args.push(flag.to_string());
-    args.push(value.into());
+/// Push an option and its value as one `--flag=value` argument: everything
+/// after the first `=` is the value, even when it is empty, begins with dashes
+/// or looks like another option.
+fn push_flag(args: &mut Vec<String>, flag: &str, value: impl AsRef<str>) {
+    args.push(format!("{flag}={}", value.as_ref()));
+}
+
+/// Push an option and its value as two arguments, or as one if the value
+/// begins with `-` and could be read as an option.
+fn push_flag_and_value(args: &mut Vec<String>, flag: &str, value: impl Into<String>) {
+    let value = value.into();
+    if value.starts_with('-') {
+        push_flag(args, flag, value);
+    } else {
+        args.push(flag.to_string());
+        args.push(value);
+    }
 }
 
 /// Build the CLI argv (without the executable), in the same order as the
 /// Python SDK's `_build_command`.
+///
+/// Option values go out as one `--flag=value` argument, except the fixed
+/// `stream-json` values and where a comment below says why not.
 pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> {
     let windows = cfg!(windows);
     let mut args = vec![
@@ -326,25 +290,34 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
         push_flag(&mut args, "--permission-mode", serialize_cli_value(&mode)?);
     }
 
-    if options.continue_conversation {
+    // With a session store, the store decides what to continue: a session it
+    // has was already rewritten to --resume. Otherwise start fresh, rather
+    // than let the CLI continue a local transcript the store never saw.
+    if options.continue_conversation && !options.session_store_enabled {
         args.push("--continue".to_string());
     }
 
-    // `--flag=value`, not two argv tokens: the CLI declares --resume with an
-    // optional value, so in the two-token form a dash-leading value would be
-    // parsed as a separate flag (flag injection).
     if let Some(resume) = options.resume.as_deref().filter(|v| !v.is_empty()) {
         reject_windows_cmd_metacharacters("resume", resume, windows)?;
-        args.push(format!("--resume={resume}"));
+        push_flag(&mut args, "--resume", resume);
     }
 
     if let Some(session_id) = options.session_id.as_deref().filter(|v| !v.is_empty()) {
         reject_windows_cmd_metacharacters("session_id", session_id, windows)?;
-        args.push(format!("--session-id={session_id}"));
+        push_flag(&mut args, "--session-id", session_id);
     }
 
     if let Some(settings) = build_settings_value(options)?.filter(|v| !v.is_empty()) {
-        push_flag(&mut args, "--settings", settings);
+        // Two arguments: Claude Code 2.0.69 and earlier ignore
+        // "--settings=<value>". A value starting with "-" can only be a file
+        // path, so "./" keeps the same file and stops it being read as an
+        // option.
+        args.push("--settings".to_string());
+        args.push(if settings.starts_with('-') {
+            format!("./{settings}")
+        } else {
+            settings
+        });
     }
 
     for dir in &options.add_dirs {
@@ -364,12 +337,12 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
     };
     if let Some(config) = &options.mcp_servers_config {
         if !config.is_empty() {
-            push_flag(&mut args, "--mcp-config", config.clone());
+            push_flag_and_value(&mut args, "--mcp-config", config.clone());
         }
         let sdk_map: std::collections::BTreeMap<_, _> = sdk_entries().collect();
         if !sdk_map.is_empty() {
             let mcp_config = serde_json::json!({ "mcpServers": sdk_map });
-            push_flag(&mut args, "--mcp-config", mcp_config.to_string());
+            push_flag_and_value(&mut args, "--mcp-config", mcp_config.to_string());
         }
     } else {
         let mut merged = options.mcp_servers.clone();
@@ -378,7 +351,7 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
         }
         if !merged.is_empty() {
             let mcp_config = serde_json::json!({ "mcpServers": merged });
-            push_flag(&mut args, "--mcp-config", mcp_config.to_string());
+            push_flag_and_value(&mut args, "--mcp-config", mcp_config.to_string());
         }
     }
 
@@ -404,14 +377,14 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
         .filter(|v| !v.is_empty())
     {
         reject_windows_cmd_metacharacters("resume_session_at", at, windows)?;
-        args.push(format!("--resume-session-at={at}"));
+        push_flag(&mut args, "--resume-session-at", at);
     }
 
     // `is_some`, not truthiness: an empty string is forwarded so the CLI
     // rejects it instead of the SDK silently disarming the guard.
     if let Some(drops) = options.resume_drops_turn.as_deref() {
         reject_windows_cmd_metacharacters("resume_drops_turn", drops, windows)?;
-        args.push(format!("--resume-drops-turn={drops}"));
+        push_flag(&mut args, "--resume-drops-turn", drops);
     }
 
     if options.session_store_enabled {
@@ -420,7 +393,7 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
 
     if let Some(setting_sources) = effective_setting_sources(options) {
         let setting_sources = serialize_setting_sources(&setting_sources)?;
-        args.push(format!("--setting-sources={setting_sources}"));
+        push_flag(&mut args, "--setting-sources", setting_sources);
     }
 
     for plugin in &options.plugins {
@@ -434,12 +407,17 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
     }
 
     for (flag, value) in &options.extra_args {
+        if flag == "settings" && options.sandbox.is_some() {
+            // Merged by build_settings_value; a second --settings flag would
+            // replace its value.
+            continue;
+        }
         match value {
             None => args.push(format!("--{flag}")),
-            // A dash-leading value would parse as a separate flag in the
-            // two-token form; the equals form always binds it.
-            Some(value) if value.starts_with('-') => args.push(format!("--{flag}={value}")),
-            Some(value) => push_flag(&mut args, &format!("--{flag}"), value.clone()),
+            // Two arguments unless dash-leading: extra_args may name a flag
+            // declared without a value, and the CLI rejects "--flag=value"
+            // for those.
+            Some(value) => push_flag_and_value(&mut args, &format!("--{flag}"), value.clone()),
         }
     }
 
@@ -482,8 +460,33 @@ pub(crate) fn build_cli_args(options: &TransportOptions) -> Result<Vec<String>> 
         }
     }
 
-    // Always last, matching the Python SDK.
-    push_flag(&mut args, "--input-format", "stream-json");
+    args.push("--input-format".to_string());
+    args.push("stream-json".to_string());
 
     Ok(args)
+}
+
+/// Whether to pass `--await-initialize`: on a resume with a bundled CLI known
+/// to accept it.
+///
+/// On a resume, the CLI can rerun a tool call that a hook deferred before it
+/// reads `initialize`, which registers the hooks; the flag makes it read
+/// `initialize` first. A CLI too old for the flag exits on it, so other CLIs
+/// never get it (pass it through `extra_args` if yours supports it). It is
+/// left off with `sdk-url`, which the CLI refuses to combine with it.
+pub(crate) fn should_await_initialize(
+    options: &TransportOptions,
+    bundled_cli_supports_it: bool,
+) -> bool {
+    // A key can hold its value too, as in `sdk-url=<url>`.
+    let has_extra = |names: &[&str]| {
+        options
+            .extra_args
+            .iter()
+            .any(|(flag, _)| names.contains(&flag.split('=').next().unwrap_or_default()))
+    };
+    let resumes = options.resume.as_deref().is_some_and(|v| !v.is_empty())
+        || options.continue_conversation
+        || has_extra(&["resume", "continue", "from-pr"]);
+    bundled_cli_supports_it && resumes && !has_extra(&["sdk-url", "await-initialize"])
 }

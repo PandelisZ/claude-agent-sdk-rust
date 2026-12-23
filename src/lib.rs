@@ -70,7 +70,9 @@ pub mod internal {
     pub mod message_parser;
     pub mod parser;
     pub mod protocol;
+    mod response;
     pub mod runtime;
+    mod sandbox_settings;
     pub mod sdk_mcp;
     pub mod session_resume;
     #[cfg(test)]
@@ -80,6 +82,7 @@ pub mod internal {
     mod stdout_decoder;
     pub mod transcript_mirror;
     pub mod transport;
+    mod until_idle;
 }
 
 // Re-export commonly used types

@@ -47,8 +47,10 @@ use crate::internal::control::{
     request_subtype, ControlCallbacks,
 };
 use crate::internal::parser::parse_message_value;
+use crate::internal::response::{is_host_only, FrameInfo, PromptTracker};
 use crate::internal::transcript_mirror::TranscriptMirrorBatcher;
 use crate::internal::transport::Transport;
+use crate::internal::until_idle::UntilIdle;
 use crate::types::hooks::check_initialize_response_hook_on_failure;
 use crate::types::{ClaudeAgentOptions, Message, TERMINAL_TASK_STATUSES};
 
@@ -98,6 +100,10 @@ pub(crate) struct RuntimeConfig {
     /// send control requests that need a reply, so stdin stays open until
     /// the run ends (Python `_has_bidirectional_needs`).
     pub bidirectional: bool,
+    /// Prepare for responses read until the CLI is idle: track prompts by
+    /// uuid and keep `sdk_host_only` frames on the queue. Off for the
+    /// one-shot query functions.
+    pub read_until_idle: bool,
 }
 
 impl RuntimeConfig {
@@ -113,19 +119,25 @@ impl RuntimeConfig {
             bidirectional: !options.sdk_mcp_servers.is_empty()
                 || !options.hooks.is_empty()
                 || options.can_use_tool.is_some(),
+            read_until_idle: false,
         }
     }
 }
 
 /// Items queued for the message consumer.
 #[allow(clippy::large_enum_variant)] // moved through a channel, never copied
-enum StreamItem {
-    Message(Message),
+pub(crate) enum StreamItem {
+    /// `info` is only filled in with `read_until_idle`, and only then can
+    /// `message` be `None` (a frame no message type covers).
+    Message {
+        message: Option<Message>,
+        info: FrameInfo,
+    },
     /// A known message type that failed to parse; the stream goes on
     /// (a response stream ends after a malformed `result`).
     ParseError {
         error: ClaudeSDKError,
-        is_result: bool,
+        info: FrameInfo,
     },
     /// The reader failed; nothing follows.
     Fatal(ClaudeSDKError),
@@ -192,6 +204,9 @@ struct RunState {
     turn_in_progress: bool,
     /// stdin is closed or the reader is gone: the run stays ended.
     run_final: bool,
+    /// `stream_input` wrote no prompt and waits for a run the CLI reported:
+    /// `idle` then ends the run even without a result.
+    waits_without_prompt: bool,
     /// Started-but-not-finished deferring tasks.
     inflight_tasks: HashSet<String>,
     /// Replaced by a fresh event when work reopens an ended run; a waiter
@@ -208,6 +223,7 @@ impl RunState {
             session_state: None,
             turn_in_progress: false,
             run_final: false,
+            waits_without_prompt: false,
             inflight_tasks: HashSet::new(),
             run_ended: Arc::new(Event::default()),
             ceiling_generation: 0,
@@ -315,6 +331,13 @@ pub(crate) struct Shared {
     bidirectional: bool,
     ceiling_ms: u64,
     verbatim_prompts: bool,
+    read_until_idle: bool,
+    prompts: Mutex<PromptTracker>,
+    /// Wakes a response waiting past its result when a prompt is sent.
+    prompt_sent: Notify,
+    /// The initialize response reported a run under way (a deferred tool
+    /// call the CLI reruns on a resume).
+    init_reports_run: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -340,6 +363,33 @@ impl Shared {
             }
         }
         message
+    }
+
+    /// The user message to write for a prompt: stamped and, with
+    /// `read_until_idle`, tracked until a result answers it.
+    pub(crate) fn prepare_prompt(&self, message: Value) -> Value {
+        let mut message = self.stamp(message);
+        if self.read_until_idle {
+            lock(&self.prompts).track(&mut message);
+            self.prompt_sent.notify_waiters();
+        }
+        message
+    }
+
+    pub(crate) fn prompts(&self) -> MutexGuard<'_, PromptTracker> {
+        lock(&self.prompts)
+    }
+
+    /// Whether a background agent or workflow the reader saw start has not
+    /// finished yet.
+    pub(crate) fn background_agents_running(&self) -> bool {
+        !lock(&self.run).inflight_tasks.is_empty()
+    }
+
+    /// The run-end ceiling; `None` for no limit.
+    pub(crate) fn run_end_ceiling(&self) -> Option<Duration> {
+        (self.ceiling_ms > 0)
+            .then(|| Duration::from_millis(self.ceiling_ms.min(MAX_RUN_END_CEILING_MS)))
     }
 
     fn enqueue_write(&self, data: Vec<u8>) -> Result<oneshot::Receiver<Result<()>>> {
@@ -491,7 +541,7 @@ impl Shared {
     fn on_session_state(self: &Arc<Self>, run: &mut RunState, state: Option<&Value>) {
         run.session_state = state.filter(|state| !state.is_null()).cloned();
         if run.state_is("idle") {
-            if run.result_received {
+            if run.result_received || run.waits_without_prompt {
                 run.maybe_end_run();
             }
             return;
@@ -519,8 +569,24 @@ impl Shared {
         self.end_input().await
     }
 
+    /// With no prompt written, prepare to wait for a run the CLI reports
+    /// under way, such as a deferred tool call it reruns on a resume; `false`
+    /// if there is none (Python `_cli_has_run_under_way`).
+    fn await_reported_run(&self) -> bool {
+        let mut run = lock(&self.run);
+        let under_way = if run.session_state.is_some() {
+            run.state_is("running") || run.state_is("requires_action")
+        } else {
+            self.init_reports_run.load(Ordering::SeqCst)
+        };
+        run.waits_without_prompt = under_way;
+        run.run_final |= !under_way;
+        under_way
+    }
+
     /// Write every prompt from `stream`, then close stdin once the run ends,
-    /// or at once if nothing was written (Python `stream_input`).
+    /// or at once if nothing was written and the CLI reports no run under way
+    /// (Python `stream_input`).
     pub(crate) async fn stream_input<S>(&self, stream: S)
     where
         S: Stream<Item = Value>,
@@ -545,22 +611,22 @@ impl Shared {
             if self.is_closed() {
                 break;
             }
+            let message = self.prepare_prompt(message);
             {
                 let mut run = lock(&self.run);
                 run.reopen_run();
                 run.result_received = false;
                 run.clear_ceiling();
             }
-            if let Err(error) = self.write_json(&self.stamp(message)).await {
+            if let Err(error) = self.write_json(&message).await {
                 tracing::error!("Prompt stream failed; closing stdin: {error}");
                 break;
             }
             written += 1;
         }
-        let result = if written > 0 {
+        let result = if written > 0 || self.await_reported_run() {
             self.wait_for_result_and_end_input().await
         } else {
-            lock(&self.run).run_final = true;
             self.end_input().await
         };
         if let Err(error) = result {
@@ -630,6 +696,7 @@ impl Runtime {
             run_end_ceiling_ms,
             verbatim_prompts,
             bidirectional,
+            read_until_idle,
         } = config;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (frame_tx, frame_rx) = mpsc::unbounded_channel();
@@ -642,7 +709,10 @@ impl Runtime {
             let errors = msg_tx.downgrade();
             mirror.set_error_sink(Arc::new(move |message| {
                 if let Some(errors) = errors.upgrade() {
-                    let _ = errors.send(StreamItem::Message(message));
+                    let _ = errors.send(StreamItem::Message {
+                        message: Some(message),
+                        info: FrameInfo::Other,
+                    });
                 }
             }));
         }
@@ -661,6 +731,10 @@ impl Runtime {
             bidirectional,
             ceiling_ms: run_end_ceiling_ms,
             verbatim_prompts,
+            read_until_idle,
+            prompts: Mutex::new(PromptTracker::default()),
+            prompt_sent: Notify::new(),
+            init_reports_run: AtomicBool::new(false),
         });
         let init = InitCall {
             call: shared.begin_control_request(init_request),
@@ -713,13 +787,23 @@ impl Runtime {
             init.blocks_on_failure,
             &Value::Object(response.clone()),
         )?;
+        let reports_run = response.get("resumes_deferred_tool") == Some(&Value::Bool(true))
+            || matches!(
+                response.get("session_state").and_then(Value::as_str),
+                Some("running" | "requires_action")
+            );
+        self.shared()
+            .init_reports_run
+            .store(reports_run, Ordering::SeqCst);
         Ok(response)
     }
 
     /// Stream the parsed messages as they arrive. With `stop_at_result` the
     /// stream ends after (and including) the next `ResultMessage`.
+    /// With `read_until_idle` it goes on until the CLI is idle instead (see
+    /// [`UntilIdle`]).
     pub(crate) fn messages(&self, stop_at_result: bool) -> MessageStream {
-        message_stream(Arc::clone(&self.inner().messages), stop_at_result, false)
+        self.message_stream(stop_at_result, false)
     }
 
     /// Like [`Runtime::messages`], but the stream keeps the queue to itself
@@ -727,7 +811,21 @@ impl Runtime {
     /// another consumer. Only for streams that are polled to the end (a
     /// background forwarder), never for streams handed to the caller.
     pub(crate) fn exclusive_messages(&self, stop_at_result: bool) -> MessageStream {
-        message_stream(Arc::clone(&self.inner().messages), stop_at_result, true)
+        self.message_stream(stop_at_result, true)
+    }
+
+    fn message_stream(&self, stop_at_result: bool, exclusive: bool) -> MessageStream {
+        let shared = Arc::clone(self.shared());
+        let queue = MessageQueue::new(Arc::clone(&self.inner().messages), exclusive);
+        if stop_at_result && shared.read_until_idle {
+            let response = UntilIdle::new(queue, shared);
+            return futures::stream::unfold(response, |mut response| async move {
+                let item = response.next().await?;
+                Some((item, response))
+            })
+            .boxed();
+        }
+        message_stream(queue, shared, stop_at_result)
     }
 
     /// Run `stream_input` for `stream` as a background task, aborted when
@@ -848,45 +946,118 @@ pub(crate) struct InitCall {
     blocks_on_failure: bool,
 }
 
+/// The consumer's side of the message queue.
+///
 /// Unless `exclusive`, the receiver is locked only while an item is
 /// awaited, never between items: a stream that is kept alive but no longer
 /// polled (say, a `receive_response()` loop the caller broke out of to
 /// interrupt) must not block a later receive. Streams polled concurrently
 /// share the queue, as upstream's iterators share one memory stream.
-fn message_stream(
+pub(crate) struct MessageQueue {
     messages: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamItem>>>,
-    stop_at_result: bool,
     exclusive: bool,
-) -> MessageStream {
-    type Receiver = mpsc::UnboundedReceiver<StreamItem>;
-    enum State {
-        Shared(Arc<tokio::sync::Mutex<Receiver>>),
-        Held(tokio::sync::OwnedMutexGuard<Receiver>),
+    held: Option<tokio::sync::OwnedMutexGuard<mpsc::UnboundedReceiver<StreamItem>>>,
+}
+
+impl MessageQueue {
+    fn new(
+        messages: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamItem>>>,
+        exclusive: bool,
+    ) -> Self {
+        Self {
+            messages,
+            exclusive,
+            held: None,
+        }
     }
-    futures::stream::unfold(Some(State::Shared(messages)), move |state| async move {
-        let item = match state? {
-            State::Shared(messages) if !exclusive => {
-                let item = messages.lock().await.recv().await?;
-                (item, State::Shared(messages))
+
+    /// The next item, already accounted for in [`Shared::prompts`]. `None` at
+    /// the end of the stream. Cancel-safe.
+    async fn next(&mut self, shared: &Shared) -> Option<StreamItem> {
+        let item = if self.exclusive {
+            if self.held.is_none() {
+                self.held = Some(Arc::clone(&self.messages).lock_owned().await);
             }
-            State::Shared(messages) => {
-                let mut receiver = messages.lock_owned().await;
-                (receiver.recv().await?, State::Held(receiver))
+            self.held.as_mut()?.recv().await
+        } else {
+            self.messages.lock().await.recv().await
+        }?;
+        if let StreamItem::Message { info, .. } | StreamItem::ParseError { info, .. } = &item {
+            if *info != FrameInfo::Other {
+                shared.prompts().consume(info);
             }
-            State::Held(mut receiver) => (receiver.recv().await?, State::Held(receiver)),
+        }
+        Some(item)
+    }
+
+    /// [`Self::next`], but also `None` once `deadline` passes with nothing
+    /// queued, or, with `stop_for_prompt`, as soon as a prompt is unanswered
+    /// (before taking another item).
+    pub(crate) async fn receive(
+        &mut self,
+        shared: &Shared,
+        deadline: Option<tokio::time::Instant>,
+        stop_for_prompt: bool,
+    ) -> Option<StreamItem> {
+        let prompt_unanswered = async {
+            if !stop_for_prompt {
+                return std::future::pending().await;
+            }
+            loop {
+                let sent = shared.prompt_sent.notified();
+                tokio::pin!(sent);
+                sent.as_mut().enable();
+                if shared.prompts().has_unanswered() {
+                    return;
+                }
+                sent.await;
+            }
         };
-        let (item, next) = item;
-        match item {
-            StreamItem::Message(message) => {
-                let done = stop_at_result && matches!(message, Message::ResultMsg { .. });
-                Some((Ok(message), (!done).then_some(next)))
+        let expired = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
             }
-            StreamItem::ParseError { error, is_result } => {
-                // A malformed result still ends the turn.
-                let done = stop_at_result && is_result;
-                Some((Err(error), (!done).then_some(next)))
-            }
-            StreamItem::Fatal(error) => Some((Err(error), None)),
+        };
+        // In this order: a prompt is tracked before it is written, so its
+        // turn's frames are never taken here; a queued item is returned even
+        // past the deadline.
+        tokio::select! {
+            biased;
+            _ = prompt_unanswered => None,
+            item = self.next(shared) => item,
+            _ = expired => None,
+        }
+    }
+}
+
+fn message_stream(queue: MessageQueue, shared: Arc<Shared>, stop_at_result: bool) -> MessageStream {
+    futures::stream::unfold(Some((queue, shared)), move |state| async move {
+        let (mut queue, shared) = state?;
+        loop {
+            return match queue.next(&shared).await? {
+                StreamItem::Message { message: None, .. }
+                | StreamItem::Message {
+                    info:
+                        FrameInfo::SessionState {
+                            host_only: true, ..
+                        },
+                    ..
+                } => continue,
+                StreamItem::Message {
+                    message: Some(message),
+                    ..
+                } => {
+                    let done = stop_at_result && matches!(message, Message::ResultMsg { .. });
+                    Some((Ok(message), (!done).then_some((queue, shared))))
+                }
+                StreamItem::ParseError { error, info } => {
+                    // A malformed result still ends the turn.
+                    let done = stop_at_result && matches!(info, FrameInfo::Result(_));
+                    Some((Err(error), (!done).then_some((queue, shared))))
+                }
+                StreamItem::Fatal(error) => Some((Err(error), None)),
+            };
         }
     })
     .boxed()
@@ -971,6 +1142,8 @@ async fn router_loop(
         };
         match event {
             None | Some(ReadEvent::Eof) => break Ok(()),
+            // close() stopped the CLI, which is not a crash.
+            Some(ReadEvent::Error(_)) if shared.is_closed() => break Ok(()),
             Some(ReadEvent::Error(error)) => break Err(error),
             Some(ReadEvent::Frame(bytes)) => {
                 if shared.is_closed() {
@@ -1118,7 +1291,8 @@ async fn route_frame(
             shared.on_session_state(&mut run, value.get("state"));
             // Frames sent only because the SDK asked for them
             // (CLAUDE_CODE_SDK_READS_SESSION_STATE); the caller did not opt in.
-            if value.get("sdk_host_only") == Some(&Value::Bool(true)) {
+            // Kept only for responses read until idle, which hide them.
+            if is_host_only(&value) && !shared.read_until_idle {
                 return;
             }
         }
@@ -1147,11 +1321,20 @@ async fn route_frame(
     }
     state.tracker.observe(&value);
 
-    let is_result = msg_type.as_deref() == Some("result");
+    let mut info = if shared.read_until_idle {
+        FrameInfo::from_frame(&value)
+    } else {
+        FrameInfo::Other
+    };
     let item = match parse_message_value(value) {
-        Ok(Some(message)) => StreamItem::Message(message),
-        Ok(None) => return,
-        Err(error) => StreamItem::ParseError { error, is_result },
+        Ok(None) if info == FrameInfo::Other => return,
+        Ok(message) => StreamItem::Message { message, info },
+        Err(error) => {
+            if msg_type.as_deref() == Some("result") && info == FrameInfo::Other {
+                info = FrameInfo::Result(Default::default());
+            }
+            StreamItem::ParseError { error, info }
+        }
     };
     let _ = messages.send(item);
 }

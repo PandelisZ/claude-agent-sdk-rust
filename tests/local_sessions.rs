@@ -735,8 +735,11 @@ async fn directory_scoping_and_long_path_prefix_fallback() {
     );
 
     // A >200-char project path whose on-disk dir carries a different hash
-    // suffix (Bun.hash vs simpleHash) is still found by prefix.
+    // suffix (Bun.hash vs simpleHash) is still found by prefix, but only if
+    // its sessions record that path: another long path can share the prefix.
     let long = root.join("x".repeat(240));
+    let long_cwd = long.to_string_lossy().to_string();
+    let other_cwd = format!("{long_cwd}-other");
     let key = claude_code_sdk_rust::project_key_for_directory(Some(&long));
     assert!(key.len() > 200);
     let on_disk = config
@@ -745,7 +748,18 @@ async fn directory_scoping_and_long_path_prefix_fallback() {
     let long_session = new_id();
     write_jsonl(
         &on_disk.join(format!("{long_session}.jsonl")),
-        &[json!({"type": "user", "uuid": "l1", "message": {"content": "long"}})],
+        &[json!({"type": "user", "uuid": "l1", "cwd": long_cwd, "message": {"content": "long"}})],
+    );
+    // Sorts first, and names the wanted path only inside a tool's input.
+    write_jsonl(
+        &config
+            .join("projects")
+            .join(format!("{}-another", &key[..200]))
+            .join(format!("{}.jsonl", new_id())),
+        &[
+            json!({"type": "assistant", "message": {"content": [{"input": {"cwd": long_cwd}}]}}),
+            json!({"type": "user", "uuid": "o1", "cwd": other_cwd, "message": {"content": "other"}}),
+        ],
     );
     let sessions = list_sessions(&ListSessionsOptions {
         directory: Some(long.to_string_lossy().to_string()),
@@ -756,6 +770,87 @@ async fn directory_scoping_and_long_path_prefix_fallback() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, long_session);
     assert_eq!(sessions[0].cwd.as_deref(), Some(long.to_str().unwrap()));
+
+    // A /cd stamp overrides the cwd the session started with.
+    let moved = root.join("x".repeat(241));
+    write_jsonl(
+        &on_disk.join(format!("{long_session}.jsonl")),
+        &[
+            json!({"type": "user", "uuid": "l1", "cwd": long_cwd, "message": {"content": "long"}}),
+            json!({"type": "relocated", "relocatedCwd": moved.to_string_lossy()}),
+        ],
+    );
+    let find = |directory: &Path| {
+        let directory = directory.to_string_lossy().to_string();
+        async move {
+            list_sessions(&ListSessionsOptions {
+                directory: Some(directory),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len()
+        }
+    };
+    assert_eq!(find(&long).await, 0);
+    assert_eq!(find(&moved).await, 1);
+}
+
+#[tokio::test]
+async fn fork_points_a_compactions_kept_messages_at_the_fork() {
+    let _lock = env_lock().await;
+    let root = unique_tmp("fork-compact");
+    let config = root.join(".claude");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let _guard = EnvGuard::set(&config);
+    let session_id = new_id();
+    let [kept, boundary, summary] = [new_id(), new_id(), new_id()];
+    let metadata = json!({
+        "trigger": "auto",
+        "preservedMessages": {"anchorUuid": summary, "uuids": [kept, "unknown"], "count": 1},
+        "preservedSegment": {"anchorUuid": "gone", "headUuid": kept},
+    });
+    let dir = project_dir_for(&config, &project);
+    write_jsonl(
+        &dir.join(format!("{session_id}.jsonl")),
+        &[
+            json!({"type": "user", "uuid": kept, "message": {"content": "a\u{2028}b"}}),
+            json!({
+                "type": "system", "subtype": "compact_boundary", "uuid": boundary,
+                "compactMetadata": metadata,
+            }),
+            json!({"type": "user", "uuid": summary, "parentUuid": boundary, "message": {"content": "s"}}),
+        ],
+    );
+    let opts = SessionMutationOptions {
+        session_id: session_id.clone(),
+        directory: Some(project.to_string_lossy().to_string()),
+    };
+
+    let fork = fork_session(&session_id, &opts, None, None).await.unwrap();
+    let entries = read_lines(&dir.join(format!("{}.jsonl", fork.session_id)));
+    // Not split at U+2028, which can stand unescaped inside a message.
+    assert_eq!(entries[0]["message"]["content"], "a\u{2028}b");
+    assert_eq!(
+        entries[1]["compactMetadata"],
+        json!({
+            "trigger": "auto",
+            "preservedMessages": {
+                "anchorUuid": entries[2]["uuid"], "uuids": [entries[0]["uuid"], "unknown"], "count": 1
+            },
+            "preservedSegment": {"anchorUuid": "gone", "headUuid": kept},
+        })
+    );
+
+    // Cut at or before the anchor, the list has no place in the fork.
+    for cut in [&boundary, &summary] {
+        let fork = fork_session(&session_id, &opts, Some(cut), None)
+            .await
+            .unwrap();
+        let entries = read_lines(&dir.join(format!("{}.jsonl", fork.session_id)));
+        assert_eq!(entries[1]["compactMetadata"], metadata);
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {

@@ -211,3 +211,16 @@ fn types_workstream_exports_are_at_crate_root() {
     let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxIgnoreViolations>();
     let _ = claude_code_sdk_rust::MirrorErrorMessage::SUBTYPE;
 }
+
+#[test]
+fn upstream_v0_2_203_exports_are_at_crate_root() {
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SDKControlSetPermissionModeResponse>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxTlsTerminateConfig>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxFilesystemConfig>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxCredentialsConfig>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxCredentialFileEntry>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxCredentialEnvVarEntry>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxAwsPair>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxSigv4Config>();
+    let _ = std::mem::size_of::<claude_code_sdk_rust::SandboxRipgrepConfig>();
+}

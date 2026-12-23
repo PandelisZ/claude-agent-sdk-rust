@@ -66,9 +66,50 @@ pub struct ClaudeAgentOptions {
     /// is marked `client_composed: true`, so Claude Code does no `@path`
     /// expansion or slash-command dispatch. Requires Claude Code 2.1.248+.
     pub verbatim_prompts: bool,
+    /// Make [`crate::ClaudeAgentClient::receive_response`] wait for
+    /// background sub-agents.
+    ///
+    /// By default a response ends at the first result, while a sub-agent
+    /// started in the background can still be running; disconnecting then
+    /// stops it and loses its work. When true, the response goes on (it can
+    /// hold several results) until Claude reports that it is idle. It ends
+    /// early if another prompt is sent after the answer to yours has arrived.
+    /// There is no time limit while a background sub-agent or workflow the
+    /// SDK saw start is running; anything else that keeps Claude busy between
+    /// turns ends the wait after `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`
+    /// (10 minutes by default, `0` for no limit).
+    ///
+    /// Background shell commands are not waited for. Needs Claude Code
+    /// 2.1.284 or later; otherwise a response stops at the first result.
+    /// Every prompt is sent with a `uuid` (yours is kept if set). The
+    /// `query` functions ignore this option.
+    pub wait_for_background_agents: bool,
+    /// Ask `can_use_tool` about tool calls that auto mode cannot check,
+    /// instead of refusing them. They arrive with
+    /// [`ToolPermissionContext::auto_mode_unchecked`] set.
+    ///
+    /// Turn this on only if a person answers `can_use_tool`: a callback that
+    /// allows everything would run those calls with no check. Needs Claude
+    /// Code 2.1.339 or later; older versions keep refusing the calls.
+    pub ask_when_auto_mode_cannot_check: bool,
     pub strict_mcp_config: bool,
     pub setting_sources: Option<Vec<SettingSource>>,
     pub skills: Option<SkillsConfig>,
+    /// The sandbox Bash commands run in.
+    ///
+    /// When `settings` (or, if that is unset, the `settings` extra arg) also
+    /// has a `sandbox` block, this is merged over it key by key. The deny
+    /// lists (`filesystem.denyRead`, `filesystem.denyWrite`,
+    /// `network.deniedDomains`, `credentials.files`, `credentials.envVars`)
+    /// are combined; `ripgrep` and `network.tlsTerminate` are replaced whole.
+    /// Values from `settings` that would undo a limit set here are dropped:
+    /// `filesystem.disabled`, `allowRead` paths that re-open a `denyRead`
+    /// path, and proxy ports when this option limits domains.
+    ///
+    /// A settings *file* is added to `filesystem.denyWrite` and gets an Edit
+    /// ask rule (unless the session starts in `bypassPermissions` mode). Its
+    /// relative paths start from its folder; those that allow access are
+    /// dropped when this option lists any `denyRead` path.
     pub sandbox: Option<SandboxSettings>,
     pub plugins: Vec<SDKPluginConfig>,
     pub max_thinking_tokens: Option<i32>,
@@ -131,6 +172,8 @@ impl Default for ClaudeAgentOptions {
             include_hook_events: false,
             forward_subagent_text: false,
             verbatim_prompts: false,
+            wait_for_background_agents: false,
+            ask_when_auto_mode_cannot_check: false,
             strict_mcp_config: false,
             setting_sources: None,
             skills: None,
